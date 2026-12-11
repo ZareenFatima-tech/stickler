@@ -6,7 +6,11 @@ from typing import Any, Dict, List, Optional
 
 from stickler.comparators.base import BaseComparator
 
-from .comparison_helper import ComparisonHelper, _match_non_structured_lists
+from .comparison_helper import (
+    ComparisonHelper,
+    _match_non_structured_lists,
+    list_is_mixed_structured,
+)
 from .hungarian_helper import HungarianHelper
 from .null_helper import NullHelper
 from .reporting_context import ReportingContext
@@ -71,7 +75,15 @@ class ComparisonHelperBase(ABC):
         matched_pairs_with_scores = []
         
         if gt_list and pred_list:
-            if comparator is None:
+            if list_is_mixed_structured(gt_list, pred_list):
+                from stickler.comparators.exact import ExactComparator
+
+                from .comparison_helper import match_mixed_lists
+
+                matched_pairs_with_scores = match_mixed_lists(
+                    gt_list, pred_list, comparator or ExactComparator()
+                )
+            elif comparator is None:
                 hungarian_info = self.hungarian_helper.get_complete_matching_info(
                     gt_list, pred_list
                 )
@@ -338,8 +350,12 @@ class ComparisonHelperBase(ABC):
 
         if matching is not None:
             return {"matching": matching}
-        if isinstance(NullHelper.first_present(gt_list), StructuredModel):
+        if isinstance(
+            NullHelper.first_present(gt_list), StructuredModel
+        ) and not list_is_mixed_structured(gt_list, []):
             return {}
+        # A mixed list (#685) still needs the field comparator and threshold
+        # for its scalar elements; model elements use their own.
         info = model._get_comparison_info(field_name)
         return {"comparator": info.comparator, "match_threshold": info.threshold}
 
@@ -375,6 +391,30 @@ class ComparisonHelperBase(ABC):
             assignments = [(i, j) for i, j, _ in matched_pairs_with_scores]
             match_threshold = matching["threshold"]
             verdicts = matching["verdicts"]
+        elif list_is_mixed_structured(gt_list, pred_list):
+            # Direct helper callers still compute their own assignments,
+            # element by element for a mixed list (#685).
+            from stickler.comparators.exact import ExactComparator
+
+            from .comparison_helper import match_mixed_lists, mixed_pair_verdict
+
+            if match_threshold is None:
+                match_threshold = 0.5
+            matched_pairs_with_scores = match_mixed_lists(
+                gt_list,
+                pred_list,
+                comparator or ExactComparator(),
+                field_name=field_name,
+            )
+            # Scores from the matcher are compare() scores for model pairs;
+            # verdicts read them against each pair's own threshold.
+            verdicts = [
+                mixed_pair_verdict(
+                    gt_list[gt_idx], pred_list[pred_idx], score, match_threshold
+                )
+                for gt_idx, pred_idx, score in matched_pairs_with_scores
+            ]
+            assignments = [(i, j) for i, j, _ in matched_pairs_with_scores]
         else:
             # Direct helper callers still compute their own assignments.
             if isinstance(NullHelper.first_present(gt_list), StructuredModel):

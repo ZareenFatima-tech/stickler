@@ -8,7 +8,6 @@ from typing import Any, Dict, List, Optional
 
 from .hungarian_helper import HungarianHelper
 from .metrics_helper import MetricsHelper
-from .null_helper import NullHelper
 
 
 class EvaluatorFormatHelper:
@@ -252,24 +251,43 @@ class EvaluatorFormatHelper:
 
         # For StructuredModel lists, compare items individually
         # Import here to avoid circular import
+        from .comparison_helper import list_is_mixed_structured, list_routes_structured
         from .structured_model import StructuredModel
 
-        if isinstance(NullHelper.first_present(gt_list, pred_list), StructuredModel):
-            # Use HungarianHelper for Hungarian matching operations
-            hungarian_helper = HungarianHelper()
+        if list_routes_structured(gt_list, pred_list):
+            if list_is_mixed_structured(gt_list, pred_list):
+                # Item metrics exist only for model pairs; match the mixed
+                # list element by element so a scalar is never paired with
+                # a model (#685). No field comparator reaches this helper,
+                # so scalars match exactly for pairing purposes.
+                from stickler.comparators.exact import ExactComparator
 
-            # Use HungarianHelper to get optimal assignments - OPTIMIZED: Single call gets all info
-            hungarian_info = hungarian_helper.get_complete_matching_info(
-                gt_list, pred_list
-            )
-            assignments = hungarian_info["assignments"]
+                from .comparison_helper import match_mixed_lists
 
-            # Create metrics for each matched pair. Through `compare_with`, so
-            # an item class's own override still runs.
+                assignments = [
+                    (gt_idx, pred_idx)
+                    for gt_idx, pred_idx, _ in match_mixed_lists(
+                        gt_list, pred_list, ExactComparator(), field_name=field_name
+                    )
+                ]
+            else:
+                hungarian_helper = HungarianHelper()
+                hungarian_info = hungarian_helper.get_complete_matching_info(
+                    gt_list, pred_list
+                )
+                assignments = hungarian_info["assignments"]
+
+            # Create metrics for each matched model pair. Through
+            # `compare_with`, so an item class's own override still runs.
             for gt_idx, pred_idx in assignments:
                 if gt_idx < len(gt_list) and pred_idx < len(pred_list):
                     gt_item = gt_list[gt_idx]
                     pred_item = pred_list[pred_idx]
+                    if not (
+                        isinstance(gt_item, StructuredModel)
+                        and isinstance(pred_item, StructuredModel)
+                    ):
+                        continue
 
                     # Compare the items with evaluator format
                     item_comparison = gt_item.compare_with(

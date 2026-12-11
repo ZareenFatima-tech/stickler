@@ -10,7 +10,12 @@ evaluation are separate: only assigned pairs that meet the element model's
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from .comparable_field import ComparableField
-from .comparison_helper import ComparisonHelper
+from .comparison_helper import (
+    ComparisonHelper,
+    list_is_mixed_structured,
+    match_mixed_lists,
+    score_mixed_pairs,
+)
 from .hungarian_helper import HungarianHelper
 from .metrics_helper import MetricsHelper
 from .null_helper import NullHelper
@@ -63,6 +68,87 @@ class StructuredListComparator:
             pred_indices = NullHelper.present_indices(pred_list)
         gt_list = NullHelper.present(gt_list)
         pred_list = NullHelper.present(pred_list)
+
+        # A mixed list (models and scalars, #685) is matched and scored
+        # element by element: model pairs by compare_with() against the
+        # element class's match_threshold, scalar pairs by the field
+        # comparator against the field threshold, cross-type pairs as
+        # false discoveries. Nested field details still come from the
+        # accepted model pairs below.
+        if list_is_mixed_structured(gt_list, pred_list):
+            matched_pairs = match_mixed_lists(
+                gt_list,
+                pred_list,
+                info.comparator,
+                model_cls=type(self.parent_model),
+                field_name=field_name,
+                warn_selected=True,
+            )
+            pair_contexts: Dict[tuple, ReportingContext] = {}
+
+            def _model_pair_scorer(gt_idx, pred_idx, gt_item, pred_item):
+                from .comparison_engine import ComparisonEngine
+                from .structured_model import StructuredModel
+
+                if (
+                    self.report_context is not None
+                    and type(gt_item).compare_with is StructuredModel.compare_with
+                ):
+                    child_context = ReportingContext()
+                    result = ComparisonEngine(gt_item).compare_with(
+                        pred_item, _report_context=child_context
+                    )
+                    pair_contexts[(gt_idx, pred_idx)] = child_context
+                    return result["overall_score"]
+                return gt_item.compare_with(pred_item)["overall_score"]
+
+            mixed = score_mixed_pairs(
+                matched_pairs,
+                gt_list,
+                pred_list,
+                info.threshold,
+                info.clip_under_threshold,
+                model_pair_scorer=_model_pair_scorer,
+                model_clip_under_threshold=self._list_clip(field_name),
+            )
+            matched_pairs = mixed["matched_pairs"]
+            verdicts = mixed["verdicts"]
+            if self.report_context is not None:
+                self.report_context.lists[field_name] = {
+                    "pairs": [
+                        (gt_indices[i], pred_indices[j], score)
+                        for i, j, score in matched_pairs
+                    ],
+                    "threshold": info.threshold,
+                    "verdicts": verdicts,
+                    "pair_results": {
+                        (gt_indices[i], pred_indices[j]): pair_contexts[(i, j)]
+                        for (i, j), is_match in zip(
+                            [(i, j) for i, j, _ in matched_pairs],
+                            verdicts,
+                            strict=True,
+                        )
+                        if is_match and (i, j) in pair_contexts
+                    },
+                }
+            field_details = self._calculate_nested_field_metrics(
+                field_name, gt_list, pred_list, matched_pairs, verdicts
+            )
+            return {
+                "overall": {
+                    "tp": mixed["tp"],
+                    "fa": mixed["fa"],
+                    "fd": mixed["fd"],
+                    "fp": mixed["fp"],
+                    "tn": 0,
+                    "fn": mixed["fn"],
+                },
+                "fields": field_details,
+                "raw_similarity_score": mixed["raw_overall_score"],
+                "similarity_score": mixed["overall_score"],
+                "threshold_applied_score": mixed["overall_score"],
+                "weight": weight,
+            }
 
         # PHASE 3 FIX: Use correct threshold source for Hungarian matching decisions
         # Should use the list element model's match_threshold, not the parent field's threshold
@@ -338,7 +424,11 @@ class StructuredListComparator:
 
         # Absent elements were dropped upstream, so the first element sources
         # the field schema.
-        first_model = gt_list[0] if gt_list else None
+        # The first model element, which need not sit first in a mixed
+        # list (#685); scalar elements have no nested fields to report.
+        first_model = next(
+            (item for item in gt_list if isinstance(item, StructuredModel)), None
+        )
         if isinstance(first_model, StructuredModel):
             model_class = first_model.__class__
 
