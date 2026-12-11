@@ -588,40 +588,57 @@ class ComparisonEngine:
                 and gt_val
                 and pred_val
             ):
-                # Check if list contains StructuredModel instances
-                if gt_val and isinstance(gt_val[0], StructuredModel) and isinstance(gt_val[0].__class__, StructuredModel):
-                    # Import HungarianHelper for matching
-                    from .hungarian_helper import HungarianHelper
-                    
-                    # For lists, we need to match them up properly using Hungarian matching
-                    hungarian_helper = HungarianHelper()
-                    hungarian_info = hungarian_helper.get_complete_matching_info(
-                        gt_val, pred_val
-                    )
-                    matched_pairs = hungarian_info["matched_pairs"]
+                # A mixed list may lead with a scalar (#685); count extra
+                # fields in its model elements. Homogeneous lists keep the
+                # behavior they had before.
+                from .comparison_helper import list_is_mixed_structured
 
-                    # Count extra fields in matched pairs
+                if list_is_mixed_structured(gt_val, pred_val):
+                    from stickler.comparators.exact import ExactComparator
+
+                    from .comparison_helper import match_mixed_lists
+
+                    matched_pairs = match_mixed_lists(
+                        gt_val, pred_val, ExactComparator(), field_name=field_name
+                    )
+
+                    # Count extra fields in matched model pairs; scalar
+                    # elements have no fields to count.
                     for gt_idx, pred_idx, similarity in matched_pairs:
                         if gt_idx < len(gt_val) and pred_idx < len(pred_val):
                             gt_item = gt_val[gt_idx]
                             pred_item = pred_val[pred_idx]
-                            nested_engine = ComparisonEngine(gt_item)
-                            fa_count += nested_engine._count_extra_fields_as_false_alarms(pred_item)
+                            if isinstance(gt_item, StructuredModel) and isinstance(
+                                pred_item, StructuredModel
+                            ):
+                                nested_engine = ComparisonEngine(gt_item)
+                                fa_count += (
+                                    nested_engine._count_extra_fields_as_false_alarms(
+                                        pred_item
+                                    )
+                                )
 
                     # For unmatched prediction items, count their extra fields too
                     matched_pred_indices = {pred_idx for _, pred_idx, _ in matched_pairs}
+                    dummy_gt = next(
+                        (
+                            item
+                            for item in gt_val
+                            if isinstance(item, StructuredModel)
+                        ),
+                        None,
+                    )
                     for pred_idx, pred_item in enumerate(pred_val):
                         if pred_idx not in matched_pred_indices:
-                            # Check if it's a StructuredModel
-                            if hasattr(pred_item, '__class__') and hasattr(pred_item.__class__, 'model_fields'):
-                                # For unmatched items, we need a dummy GT to compare against
-                                if gt_val:  # Use first GT item as template
-                                    dummy_gt = gt_val[0]
+                            if isinstance(pred_item, StructuredModel):
+                                if dummy_gt is not None:
                                     nested_engine = ComparisonEngine(dummy_gt)
-                                    fa_count += nested_engine._count_extra_fields_as_false_alarms(pred_item)
-                                else:
-                                    # If no GT items, count all extra fields in this pred item
-                                    if hasattr(pred_item, "__pydantic_extra__"):
-                                        fa_count += len(pred_item.__pydantic_extra__)
+                                    fa_count += (
+                                        nested_engine._count_extra_fields_as_false_alarms(
+                                            pred_item
+                                        )
+                                    )
+                                elif hasattr(pred_item, "__pydantic_extra__"):
+                                    fa_count += len(pred_item.__pydantic_extra__)
 
         return fa_count

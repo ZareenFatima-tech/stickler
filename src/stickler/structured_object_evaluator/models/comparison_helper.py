@@ -17,7 +17,11 @@ from pydantic import BaseModel
 from stickler.comparators.base import BaseComparator
 from stickler.comparators.exact import ExactComparator
 
-from .hungarian_helper import HungarianHelper
+from .hungarian_helper import (
+    HungarianHelper,
+    _fails_required_match,
+    defer_pair_warnings,
+)
 from .null_helper import NullHelper
 from .optional_annotation import (
     is_union,
@@ -198,6 +202,232 @@ def _match_non_structured_lists(
     if warn_selected and isinstance(element_comparator, _ClassGatedComparator):
         element_comparator.warn_for_selected(gt_list, pred_list, pairs)
     return [(gt_indices[i], pred_indices[j], score) for i, j, score in pairs]
+
+
+def _is_structured_model(value: Any) -> bool:
+    from .structured_model import StructuredModel
+
+    return isinstance(value, StructuredModel)
+
+
+def list_is_mixed_structured(gt_list: List[Any], pred_list: List[Any]) -> bool:
+    """Whether the lists hold both models and non-models (#685).
+
+    ``List[Union[str, Model]]`` is the declared shape, but the values decide:
+    a mixed list must not take its comparison path from whichever element
+    happens to sit first, or ``[Model, "x"]`` crashes in the structured
+    comparator while ``["x", Model]`` scores the model as a string.
+    """
+    # A plain pydantic model element is not a scalar: it keeps the legacy
+    # structured-list behavior, so only a value that is no model at all
+    # makes a list mixed. One list must itself hold both kinds: a list of
+    # models against a list of scalars keeps its legacy reading, where the
+    # model pair scores by compare() (#327).
+    def _mixed(items: List[Any]) -> bool:
+        present = NullHelper.present(items)
+        return any(_is_structured_model(item) for item in present) and any(
+            not isinstance(item, BaseModel) for item in present
+        )
+
+    return _mixed(gt_list) or _mixed(pred_list)
+
+
+def list_routes_structured(gt_list: List[Any], pred_list: List[Any]) -> bool:
+    """Whether a list pair takes the structured-list path.
+
+    A mixed list does, wherever its models sit (#685). Otherwise the legacy
+    rule stands: the first present element decides, so a list of plain
+    pydantic models with a structured model behind them keeps the gated
+    primitive path it had before.
+    """
+    return list_is_mixed_structured(gt_list, pred_list) or _is_structured_model(
+        NullHelper.first_present(gt_list, pred_list)
+    )
+
+
+class _MixedElementComparator(BaseComparator):
+    """Scores one element pair of a mixed list by the pair's own types.
+
+    Model against model uses the model's ``compare()``, as the structured
+    matcher does; scalar against scalar uses the field's comparator (behind
+    the plain-model class gate when the list holds one); a model against a
+    scalar is a mismatch scoring 0.0, never a stringified comparison.
+    """
+
+    def __init__(self, inner: BaseComparator, model_cls=None, field_name: str = ""):
+        super().__init__(getattr(inner, "threshold", 0.5))
+        self._inner = inner
+        self._model_cls = model_cls
+        self._field_name = field_name
+        self._gated = None
+
+    def _scalar_comparator(self, gt_list, pred_list):
+        if self._gated is None:
+            if _holds_a_plain_model(gt_list) or _holds_a_plain_model(pred_list):
+                self._gated = _ClassGatedComparator(
+                    self._inner,
+                    model_cls=self._model_cls,
+                    field_name=self._field_name,
+                )
+            else:
+                self._gated = self._inner
+        return self._gated
+
+    def _compare(self, gt_val: Any, pred_val: Any) -> float:
+        gt_model = _is_structured_model(gt_val)
+        pred_model = _is_structured_model(pred_val)
+        if gt_model and pred_model:
+            return gt_val.compare(pred_val)
+        if gt_model or pred_model:
+            return 0.0
+        return self._scalar_comparator([gt_val], [pred_val]).compare(
+            gt_val, pred_val
+        )
+
+
+def match_mixed_lists(
+    gt_list: List[Any],
+    pred_list: List[Any],
+    comparator: BaseComparator,
+    *,
+    model_cls=None,
+    field_name: str = "",
+    warn_selected: bool = False,
+) -> List[tuple]:
+    """Hungarian-match a mixed list, indices in the callers' lists."""
+    from stickler.algorithms.hungarian import HungarianMatcher
+
+    gt_indices = NullHelper.present_indices(gt_list)
+    pred_indices = NullHelper.present_indices(pred_list)
+    gt_present = [gt_list[i] for i in gt_indices]
+    pred_present = [pred_list[j] for j in pred_indices]
+    element_comparator = _MixedElementComparator(
+        comparator, model_cls=model_cls, field_name=field_name
+    )
+    # Prime the plain-model gate from the whole lists, as
+    # _match_non_structured_lists does, so selected-pair warnings replay.
+    element_comparator._scalar_comparator(gt_present, pred_present)
+    matcher = HungarianMatcher(
+        element_comparator,
+        match_threshold=0.0,
+        normalize_values=False,
+        is_pair_excluded=_fails_required_match,
+    )
+    with defer_pair_warnings():
+        pairs = matcher.calculate_metrics(gt_present, pred_present)["matched_pairs"]
+    gated = element_comparator._gated
+    if warn_selected and isinstance(gated, _ClassGatedComparator):
+        gated.warn_for_selected(gt_present, pred_present, pairs)
+    return [(gt_indices[i], pred_indices[j], score) for i, j, score in pairs]
+
+
+def mixed_pair_verdict(
+    gt_val: Any, pred_val: Any, score: float, field_threshold: float
+) -> bool:
+    """Whether one mixed-list pair is a TP, by the pair's own threshold.
+
+    A model pair answers to its element class's ``match_threshold``, as in a
+    homogeneous structured list; a scalar pair to the field threshold, as in
+    a primitive list; a cross-type pair is always a false discovery.
+    """
+    gt_model = _is_structured_model(gt_val)
+    pred_model = _is_structured_model(pred_val)
+    if gt_model and pred_model:
+        threshold = getattr(gt_val.__class__, "match_threshold", 0.7)
+    elif gt_model or pred_model:
+        return False
+    else:
+        threshold = field_threshold
+    return ThresholdHelper.is_above_threshold(score, threshold)
+
+
+def score_mixed_pairs(
+    matched_pairs: List[tuple],
+    gt_list: List[Any],
+    pred_list: List[Any],
+    field_threshold: float,
+    clip_under_threshold: bool = True,
+    *,
+    model_pair_scorer=None,
+    model_clip_under_threshold: bool = False,
+) -> Dict[str, Any]:
+    """Score matched mixed-list pairs, each by its own types (#685).
+
+    ``matched_pairs`` indices address ``gt_list``/``pred_list`` as given
+    (absent elements already dropped by the caller, or not: counts use the
+    present elements either way). A model pair's score is its
+    ``compare_with()`` overall score, as in a structured list; a scalar
+    pair's is the field comparator's; a cross-type pair scores 0.0.
+    ``model_pair_scorer(gt_idx, pred_idx, gt_item, pred_item)`` may supply
+    the model score instead, for callers capturing a reporting traversal.
+    """
+    gt_present = NullHelper.present(gt_list)
+    pred_present = NullHelper.present(pred_list)
+
+    corrected_pairs = []
+    verdicts = []
+    for gt_idx, pred_idx, raw_score in matched_pairs:
+        gt_item = gt_list[gt_idx]
+        pred_item = pred_list[pred_idx]
+        if _is_structured_model(gt_item) and _is_structured_model(pred_item):
+            if model_pair_scorer is not None:
+                score = model_pair_scorer(gt_idx, pred_idx, gt_item, pred_item)
+            else:
+                score = gt_item.compare_with(pred_item)["overall_score"]
+        elif _is_structured_model(gt_item) or _is_structured_model(pred_item):
+            score = 0.0
+        else:
+            # The matcher's score already is the field comparator's, gate
+            # included; re-calling it would also lose the matcher's value
+            # preparation (a dict element scores there, and raises here).
+            score = raw_score
+        corrected_pairs.append((gt_idx, pred_idx, score))
+        verdicts.append(
+            mixed_pair_verdict(gt_item, pred_item, score, field_threshold)
+        )
+
+    tp = int(sum(verdicts))
+    fd = len(verdicts) - tp
+    fn = len(gt_present) - len(corrected_pairs)
+    fa = len(pred_present) - len(corrected_pairs)
+    if not corrected_pairs:
+        overall_score = 1.0 if not gt_present and not pred_present else 0.0
+        raw_overall_score = overall_score
+    else:
+        coverage = len(corrected_pairs) / max(len(gt_present), len(pred_present))
+        raw_overall_score = (
+            sum(score for _, _, score in corrected_pairs) / len(corrected_pairs)
+        ) * coverage
+        # A model pair keeps its partial score unless the field explicitly
+        # opted into clipping, as in a homogeneous structured list (#415);
+        # a scalar pair follows the field's clip setting, as in a primitive
+        # list. A cross-type pair scores 0.0 either way.
+        clipped = [
+            score
+            if is_match
+            or not (
+                model_clip_under_threshold
+                if _is_structured_model(gt_list[gt_idx])
+                and _is_structured_model(pred_list[pred_idx])
+                else clip_under_threshold
+            )
+            else 0.0
+            for (gt_idx, pred_idx, score), is_match in zip(
+                corrected_pairs, verdicts, strict=True
+            )
+        ]
+        overall_score = (sum(clipped) / len(clipped)) * coverage
+    return {
+        "tp": tp,
+        "fd": fd,
+        "fa": fa,
+        "fn": fn,
+        "fp": fd + fa,
+        "overall_score": overall_score,
+        "raw_overall_score": raw_overall_score,
+        "matched_pairs": corrected_pairs,
+        "verdicts": verdicts,
+    }
 
 
 def _maybe_absent(val: Any) -> bool:
@@ -471,6 +701,37 @@ class ComparisonHelper:
         # Use HungarianHelper for Hungarian matching operations
         hungarian_helper = HungarianHelper()
         from .structured_model import StructuredModel
+
+        # A mixed list (models and scalars, #685) is matched and scored
+        # element by element, whichever type sits first. Routing it by its
+        # first element crashed the structured path on a scalar and scored
+        # models as strings on the primitive path.
+        if list_is_mixed_structured(gt_list, pred_list):
+            matched_pairs = match_mixed_lists(
+                gt_list,
+                pred_list,
+                comparator,
+                model_cls=model_cls,
+                field_name=field_name,
+                warn_selected=True,
+            )
+            result = score_mixed_pairs(
+                matched_pairs,
+                gt_list,
+                pred_list,
+                threshold,
+                clip_under_threshold,
+            )
+            if matching_sink is not None:
+                matching_sink.update(
+                    pairs=[
+                        (gt_indices[i], pred_indices[j], score)
+                        for i, j, score in result["matched_pairs"]
+                    ],
+                    threshold=threshold,
+                    verdicts=result["verdicts"],
+                )
+            return result
 
         # Use the appropriate comparator based on item types
         # Import here to avoid circular import

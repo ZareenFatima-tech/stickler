@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from .comparison_helper import (
     list_pair_is_one_value,
+    list_routes_structured,
     scalar_pair_comparator,
 )
 from .configuration_helper import ConfigurationHelper
@@ -229,9 +230,11 @@ class ComparisonDispatcher:
         # CASE 2: Both are lists (non-empty, null/empty cases already handled in STEP 3)
         # Determine if this is a structured list or primitive list by inspecting elements
         elif isinstance(gt_val, list) and isinstance(pred_val, list):
-            # Check if this is a List[StructuredModel] by inspecting the first
-            # element that is not None (#386).
-            if isinstance(NullHelper.first_present(gt_val, pred_val), StructuredModel):
+            # A mixed List[Union[str, Model]] routes here whichever type
+            # sits first (#685) and is scored element by element in the
+            # structured comparator; other lists keep the first-present
+            # element rule (#386).
+            if list_routes_structured(gt_val, pred_val):
                 # Delegate to StructuredListComparator for List[StructuredModel]
                 return self.structured_list_comparator.compare_struct_list_with_scores(
                     gt_val, pred_val, field_name
